@@ -2,3 +2,4 @@
 /.idea
 cstimer.iml
 .venv/
+venv/
