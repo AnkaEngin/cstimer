@@ -237,6 +237,56 @@ var tools = (function() {
 			kernel.setProp('toolHide', false);
 		}
 
+		// Tool resizing: the tools window is anchored bottom-right, so each tool gets a grip at
+		// its top-left corner and dragging it up/left grows the tool. Double-click resets.
+		// Sizes are kept in the 'toolSize' property as {toolIdx: [width, height]}.
+		var toolSizes = {};
+
+		function setToolSize(idx, size) {
+			if (size) {
+				toolSizes[idx] = [
+					Math.round(Math.min(Math.max(size[0], 80), window.innerWidth * 0.95)),
+					Math.round(Math.min(Math.max(size[1], 40), window.innerHeight * 0.9))
+				];
+				// width()/height() set the content size whatever the box-sizing, matching the getters used while dragging
+				fdivs[idx].css({'max-width': 'none', 'max-height': 'none'})
+					.width(toolSizes[idx][0]).height(toolSizes[idx][1]);
+			} else {
+				delete toolSizes[idx];
+				fdivs[idx].css({'width': '', 'height': '', 'max-width': '', 'max-height': ''});
+			}
+		}
+
+		function saveToolSizes() {
+			kernel.setProp('toolSize', JSON.stringify(toolSizes));
+		}
+
+		function addResizeGrip(idx) {
+			var grip = $('<span class="tool-grip" title="Drag to resize, double-click to reset">');
+			var start = null;
+			grip.on('pointerdown', function(e) {
+				var oe = e.originalEvent;
+				start = [oe.clientX, oe.clientY, fdivs[idx].width(), fdivs[idx].height()];
+				this.setPointerCapture(oe.pointerId);
+				return false; // no text selection, and keep the timer from seeing the press
+			}).on('pointermove', function(e) {
+				if (start) {
+					var oe = e.originalEvent;
+					setToolSize(idx, [start[2] + start[0] - oe.clientX, start[3] + start[1] - oe.clientY]);
+				}
+			}).on('pointerup pointercancel', function() {
+				if (start) {
+					start = null;
+					saveToolSizes();
+				}
+			}).dblclick(function() {
+				setToolSize(idx, null);
+				saveToolSizes();
+				return false;
+			});
+			divs[idx].prepend(grip);
+		}
+
 		$(function() {
 			kernel.regListener('tools', 'property', procSignal, /^(?:img(Size|Rep)|image|toolsfunc|NTools|col(?:cube|pyr|skb|sq1|mgm|fto|clk|15p|ico)|toolHide|toolPos)$/);
 			kernel.regListener('tools', 'scramble', procSignal);
@@ -246,12 +296,14 @@ var tools = (function() {
 			var mainDiv = $('<div id="toolsDiv"/>');
 			for (var i = 0; i < 4; i++) {
 				fdivs[i].click(showFuncSpan);
-				funcSpan[i].append("<br>", TOOLS_SELECTFUNC, funcMenu[i].select1, funcMenu[i].select2);
+				funcSpan[i].append("<br>", funcMenu[i].select1, funcMenu[i].select2);
 				divs[i].append(fdivs[i], funcSpan[i]).appendTo(mainDiv);
+				addResizeGrip(i);
 				if (i == 1) {
 					mainDiv.append('<br>');
 				}
 			}
+
 
 			kernel.regProp('tools', 'toolPos', 1, PROPERTY_TOOLPOS, ['b', ['b', 'f', 't'], PROPERTY_TOOLPOS_STR.split('|')], 1);
 			kernel.regProp('tools', 'solSpl', 0, PROPERTY_HIDEFULLSOL, [false]);
@@ -269,6 +321,15 @@ var tools = (function() {
 			funcs = JSON.parse(funcStr);
 			kernel.addWindow('tools', BUTTON_TOOLS, mainDiv, false, true, 6);
 			kernel.regProp('ui', 'toolHide', ~0, 'Hide Tools Selector', [false]);
+
+			// restore sizes once the tools are in the page, so their padding can be measured
+			kernel.regProp('tools', 'toolSize', ~5, 'Tool Size', ['{}']);
+			try {
+				var savedSizes = JSON.parse(kernel.getProp('toolSize', '{}'));
+				for (var idx in savedSizes) {
+					setToolSize(~~idx, savedSizes[idx]);
+				}
+			} catch (e) {}
 		});
 
 		/**

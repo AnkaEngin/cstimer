@@ -34,7 +34,7 @@ var help = execMain(function(regProp, setProp, getProp) {
 			for (var type in docs) {
 				$('<div />').html(type).addClass(type == val ? 'tab enable' : 'tab disable').click(leftClick).appendTo(left);
 			}
-			elems = left.children();
+			elems = left.children()
 		}
 		elems.each(function(idx, elem) {
 			elem = $(elem);

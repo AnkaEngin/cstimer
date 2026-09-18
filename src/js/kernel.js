@@ -473,6 +473,173 @@ var kernel = execMain(function() {
 
 		var fullButton = $('<span style="position:absolute;left:0.5em" class="click">&nbsp;\u21f1&nbsp;</span>');
 		var refreshButton = $('<span style="float:left;" class="click">&nbsp;\u21bb&nbsp;</span>');
+		var floatButton = $('<span style="position:absolute;right:0.5em" class="click">&nbsp;\u2922&nbsp;</span>');
+		var isFloating = false;
+		var floatSavedValues = null;
+		var floatHiddenByTimer = false;
+		var floatSavedScroll = 0;
+
+		function enableFloatMode() {
+			isFloating = true;
+			var rect = dialog[0].getBoundingClientRect();
+			dialog.addClass('dialog-float');
+			dialog.css({
+				left: rect.left + 'px',
+				top: rect.top + 'px',
+				right: 'auto',
+				bottom: 'auto',
+				width: rect.width + 'px',
+				height: rect.height + 'px'
+			});
+			// Hide the gray overlay so the rest of the app is usable
+			gray.hide();
+			// Hide buttons row in float mode
+			buttons.hide();
+			updateFloatFontSize();
+		}
+
+		function disableFloatMode() {
+			isFloating = false;
+			floatHiddenByTimer = false;
+			dialog.removeClass('dialog-float');
+			dialog.css({
+				left: '', top: '', right: '', bottom: '',
+				width: '', height: '', 'font-size': ''
+			});
+			buttons.show();
+		}
+
+		function floatTimerHide() {
+			if (!isFloating) return;
+			// Save scroll position of the textarea/content inside the dialog
+			var el = value.find('textarea')[0] || value.children()[0];
+			floatSavedScroll = el ? el.scrollTop : 0;
+			floatHiddenByTimer = true;
+			dialog.hide();
+		}
+
+		function floatTimerShow() {
+			if (!floatHiddenByTimer) return;
+			floatHiddenByTimer = false;
+			dialog.show();
+			// Restore scroll position
+			var el = value.find('textarea')[0] || value.children()[0];
+			if (el) {
+				el.scrollTop = floatSavedScroll;
+			}
+		}
+
+		function updateFloatFontSize() {
+			if (!isFloating) return;
+			var w = dialog.width();
+			var h = dialog.height();
+			var area = w * h;
+			var baseArea = window.innerWidth * window.innerHeight * 0.36;
+			var scale = Math.sqrt(area / baseArea);
+			scale = Math.max(0.5, Math.min(2.0, scale));
+			dialog.css('font-size', scale + 'em');
+		}
+
+		(function initFloatInteractions() {
+			var dragOffsetX, dragOffsetY, isDragging = false;
+			var isResizing = false, resizeEdge = '', startX, startY, startW, startH, startL, startT;
+			var EDGE_SIZE = 8;
+
+			function getEdge(e) {
+				if (!isFloating) return '';
+				var rect = dialog[0].getBoundingClientRect();
+				var x = e.clientX - rect.left;
+				var y = e.clientY - rect.top;
+				var edge = '';
+				if (y < EDGE_SIZE) edge += 'n';
+				else if (y > rect.height - EDGE_SIZE) edge += 's';
+				if (x < EDGE_SIZE) edge += 'w';
+				else if (x > rect.width - EDGE_SIZE) edge += 'e';
+				return edge;
+			}
+
+			var cursorMap = {
+				'n': 'ns-resize', 's': 'ns-resize',
+				'e': 'ew-resize', 'w': 'ew-resize',
+				'ne': 'nesw-resize', 'sw': 'nesw-resize',
+				'nw': 'nwse-resize', 'se': 'nwse-resize'
+			};
+
+			dialog.on('mousemove', function(e) {
+				if (!isFloating || isDragging || isResizing) return;
+				var edge = getEdge(e);
+				dialog.css('cursor', cursorMap[edge] || '');
+			});
+
+			dialog.on('mousedown touchstart', function(e) {
+				if (!isFloating) return;
+				var evt = e.originalEvent.touches ? e.originalEvent.touches[0] : e;
+				var edge = getEdge(evt);
+				if (edge) {
+					// Edge resize
+					e.preventDefault();
+					e.stopPropagation();
+					isResizing = true;
+					resizeEdge = edge;
+					startX = evt.clientX;
+					startY = evt.clientY;
+					startW = dialog.width();
+					startH = dialog.height();
+					startL = dialog[0].offsetLeft;
+					startT = dialog[0].offsetTop;
+				}
+			});
+
+			title.on('mousedown touchstart', function(e) {
+				if (!isFloating) return;
+				if ($(e.target).hasClass('click')) return;
+				var evt = e.originalEvent.touches ? e.originalEvent.touches[0] : e;
+				var edge = getEdge(evt);
+				if (edge) return; // Let edge resize handle it
+				e.preventDefault();
+				isDragging = true;
+				dragOffsetX = evt.clientX - dialog[0].offsetLeft;
+				dragOffsetY = evt.clientY - dialog[0].offsetTop;
+			});
+
+			$(document).on('mousemove touchmove', function(e) {
+				if (!isDragging && !isResizing) return;
+				var evt = e.originalEvent.touches ? e.originalEvent.touches[0] : e;
+				if (isDragging) {
+					dialog.css({
+						left: (evt.clientX - dragOffsetX) + 'px',
+						top: (evt.clientY - dragOffsetY) + 'px'
+					});
+				} else if (isResizing) {
+					var dx = evt.clientX - startX;
+					var dy = evt.clientY - startY;
+					var css = {};
+					if (resizeEdge.indexOf('e') !== -1) {
+						css.width = Math.max(200, startW + dx) + 'px';
+					}
+					if (resizeEdge.indexOf('w') !== -1) {
+						var newW = Math.max(200, startW - dx);
+						css.width = newW + 'px';
+						css.left = (startL + startW - newW) + 'px';
+					}
+					if (resizeEdge.indexOf('s') !== -1) {
+						css.height = Math.max(120, startH + dy) + 'px';
+					}
+					if (resizeEdge.indexOf('n') !== -1) {
+						var newH = Math.max(120, startH - dy);
+						css.height = newH + 'px';
+						css.top = (startT + startH - newH) + 'px';
+					}
+					dialog.css(css);
+					updateFloatFontSize();
+				}
+			});
+
+			$(document).on('mouseup touchend', function() {
+				isDragging = false;
+				isResizing = false;
+			});
+		})();
 
 		function toggleFullScreen() {
 			if (!document.fullscreenElement) {
@@ -488,6 +655,19 @@ var kernel = execMain(function() {
 		// callback(Ok|Cancel|Gray): undefined => no such button (keep dialog open), $.noop => empty callback (hide the dialog)
 		// extraButton: [text, callbackWhenClicked]
 		function showDialog(values, diagclass, titlestr, callback) {
+			// If already floating and a new stats dialog is opening, keep float position/size
+			var wasFloating = isFloating && diagclass == 'stats';
+			var savedCss = null;
+			if (wasFloating) {
+				savedCss = {
+					left: dialog.css('left'),
+					top: dialog.css('top'),
+					width: dialog.css('width'),
+					height: dialog.css('height')
+				};
+				isFloating = false;
+				floatHiddenByTimer = false;
+			}
 			isPopup = true;
 			dialog.removeClass().addClass('dialog').addClass('dialog' + diagclass);
 			title.html(titlestr);
@@ -496,6 +676,26 @@ var kernel = execMain(function() {
 			} else if (diagclass == 'logo') {
 				title.prepend(refreshButton.unbind('click').click(function() {
 					location.reload(true);
+				}));
+			}
+			if (diagclass == 'stats') {
+				floatSavedValues = values;
+				title.append(floatButton.unbind('click').click(function() {
+					if (isFloating) {
+						disableFloatMode();
+						// Re-show the gray overlay and buttons as normal dialog
+						gray.stop(true, true).fadeIn(100);
+						gray.unbind("click");
+						if (floatSavedValues && floatSavedValues[3] != undefined) {
+							gray.click(function() {
+								$.waitUser.call();
+								floatSavedValues[3] && floatSavedValues[3]();
+								hideDialog();
+							});
+						}
+					} else {
+						enableFloatMode();
+					}
 				}));
 			}
 			value.children().appendTo(temp);
@@ -534,16 +734,38 @@ var kernel = execMain(function() {
 				})(values[i][1])));
 			}
 
-			dialog.stop(true, true).fadeTo(100, 0.98, function() {
-				values[0].focus();
-				callback && callback();
-			});
-			gray.stop(true, true).fadeIn(100, function(diagclass) {
+			if (wasFloating) {
+				// Re-enter float mode at the same position/size
+				isFloating = true;
+				dialog.addClass('dialog-float');
+				dialog.css({
+					left: savedCss.left,
+					top: savedCss.top,
+					right: 'auto',
+					bottom: 'auto',
+					width: savedCss.width,
+					height: savedCss.height
+				});
+				gray.hide();
+				buttons.hide();
+				dialog.stop(true, true).show();
+				updateFloatFontSize();
 				pushSignal('dialog', diagclass);
-			}.bind(null, diagclass));
+			} else {
+				dialog.stop(true, true).fadeTo(100, 0.98, function() {
+					values[0].focus();
+					callback && callback();
+				});
+				gray.stop(true, true).fadeIn(100, function(diagclass) {
+					pushSignal('dialog', diagclass);
+				}.bind(null, diagclass));
+			}
 		}
 
 		function hideDialog() {
+			if (isFloating) {
+				disableFloatMode();
+			}
 			dialog.stop(true, true).fadeOut(100, function() {
 				if (isPopup) {
 					return;
@@ -568,6 +790,7 @@ var kernel = execMain(function() {
 					modules[module].div.stop(true, true).fadeOut(100);
 				}
 			}
+			floatTimerHide();
 			pushSignal('ashow', false);
 		}
 
@@ -582,6 +805,7 @@ var kernel = execMain(function() {
 					modules[module].div.stop(true, true).fadeIn(100);
 				}
 			}
+			floatTimerShow();
 			pushSignal('ashow', true);
 		}
 
@@ -890,7 +1114,7 @@ var kernel = execMain(function() {
 			},
 			hide: hide,
 			show: show,
-			isPop: function(){return isPopup;},
+			isPop: function(){return isPopup && !isFloating;},
 			toggleLeftBar: toggleLeftBar
 		};
 	})();

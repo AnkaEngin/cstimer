@@ -949,6 +949,9 @@ var scramble = ISCSTIMER && execMain(function(rn, rndEl) {
 		getTypeIdx: getTypeIdx,
 		scrStd: scrStd,
 		pushScramble: pushScramble,
-		setCacheEnable: setCacheEnable
+		setCacheEnable: setCacheEnable,
+		prependTitle: function(elem) {
+			title.prepend(elem);
+		}
 	}
 }, [mathlib.rn, mathlib.rndEl]);

@@ -14,10 +14,231 @@ var stats = execMain(function(kpretty, round, kpround) {
 	var avgRow = $('<tr>');
 	var showAllRow = $('<tr class="click" ><th class="click" colspan="15">...</th></tr>');
 
+	// Extra rows live in the same table as the main rows so columns stay aligned;
+	// expanding/collapsing is a CSS transition driven by the 'stat-open' class.
+	var EXTRA_ANIM_MS = 300;
+	var extraStatsExpanded = false;
 	var sumtable = $('<table class="sumtable">').click(function(e) {
+		if ($(e.target).closest('.stat-toggle-row').length) {
+			toggleExtraStats();
+			return;
+		}
 		infoClick(times_stats_table, timesAt, e);
 	}).addClass("table");
 	var sumtableDiv = $('<div class="statc">');
+
+	// Total time of one or more sessions, shown at the left of the scramble bar:
+	// a session picker (checkbox list with an "All sessions" option) followed by the total.
+	// Selection is kept in the 'totalss' property: 'all', a JSON list of session
+	// indices, or '' (default) to follow the current session.
+	var totalTime = (function() {
+		var wrap = $('<span class="total-time">');
+		var trigger = $('<input type="button" class="total-ss-btn">');
+		var text = $('<span class="total-ss-text">');
+		var popup = $('<div class="popup total-ss-pop">');
+		var cache = {}; // ssidx => [signature, total ms] for sessions other than the current one
+		var reqId = 0;
+
+		wrap.append(trigger, text, popup);
+
+		// session indices sorted by rank, plus the session data they index into
+		function getSessions() {
+			var ssData = JSON.parse(kernel.getProp('sessionData'));
+			var ssN = ~~kernel.getProp('sessionN');
+			var sessions = [];
+			for (var i = 1; i <= ssN; i++) {
+				if (ssData[i]) {
+					sessions.push(i);
+				}
+			}
+			sessions.sort(function(a, b) {
+				return ssData[a]['rank'] - ssData[b]['rank'];
+			});
+			return [sessions, ssData];
+		}
+
+		function getSelected(sessions) {
+			var val = kernel.getProp('totalss', '');
+			if (val == 'all') {
+				return sessions.slice();
+			}
+			var list;
+			try {
+				list = val ? JSON.parse(val) : [~~kernel.getProp('session')];
+			} catch (e) {
+				list = [~~kernel.getProp('session')];
+			}
+			return sessions.filter(function(idx) {
+				return list.indexOf(idx) != -1;
+			});
+		}
+
+		function sessionTotal(idx, ssData) {
+			var total = 0;
+			if (idx == ~~kernel.getProp('session')) {
+				for (var i = 0; i < times.length; i++) {
+					var t = timeAt(i);
+					if (t > 0) {
+						total += t;
+					}
+				}
+				return Promise.resolve(total);
+			}
+			var sig = JSON.stringify([ssData[idx]['stat'], ssData[idx]['date'], roundMilli]);
+			if (cache[idx] && cache[idx][0] == sig) {
+				return Promise.resolve(cache[idx][1]);
+			}
+			return storage.get(idx).then(function(ssTimes) {
+				for (var i = 0; i < ssTimes.length; i++) {
+					var t = ssTimes[i][0];
+					var val = roundMilli * ~~((t[0] + t[1]) / roundMilli);
+					if (t[0] != -1 && val > 0) {
+						total += val;
+					}
+				}
+				cache[idx] = [sig, total];
+				return total;
+			});
+		}
+
+		function formatTotal(totalMs) {
+			totalMs = Math.round(totalMs);
+			var h = Math.floor(totalMs / 3600000);
+			var m = Math.floor(totalMs / 60000) % 60;
+			var s = Math.floor(totalMs / 1000) % 60;
+			var ms = totalMs % 1000;
+			return h + ':' + (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s + '.' + ('00' + ms).slice(-3);
+		}
+
+		function render(str) {
+			text.text(str).attr('title', str);
+			fit();
+		}
+
+		// keep the text clear of the centered scramble selects; long session lists get an ellipsis
+		function fit() {
+			var next = wrap.nextAll('nobr')[0];
+			if (wrap.css('position') != 'absolute' || !next || !wrap[0].offsetParent) {
+				text.css('max-width', '');
+				return;
+			}
+			var avail = next.offsetLeft - wrap[0].offsetLeft - trigger.outerWidth(true) - 16;
+			text.css('max-width', Math.max(avail, 40) + 'px');
+		}
+
+		function update() {
+			if (isInit) {
+				return;
+			}
+			var ss = getSessions();
+			var sessions = ss[0];
+			var ssData = ss[1];
+			var sel = getSelected(sessions);
+			var isAll = sel.length == sessions.length;
+			var names = sel.map(function(idx) {
+				return ssData[idx]['name'];
+			});
+			trigger.val((isAll ? 'All sessions' : sel.length == 1 ? names[0] : sel.length + ' sessions') + ' ▾');
+			var id = ++reqId;
+			if (sel.length == 0) {
+				trigger.val('Sessions ▾');
+				render('total: -');
+				return;
+			}
+			Promise.all(sel.map(function(idx) {
+				return sessionTotal(idx, ssData);
+			})).then(function(totals) {
+				if (id != reqId) { // a newer update is in flight
+					return;
+				}
+				var total = totals.reduce(function(a, b) {
+					return a + b;
+				}, 0);
+				render('total: ' + formatTotal(total) + ' (' + (isAll ? 'all sessions' : names.join(', ')) + ')');
+			});
+		}
+
+		function buildPopup() {
+			var ss = getSessions();
+			var sessions = ss[0];
+			var ssData = ss[1];
+			var sel = getSelected(sessions);
+			popup.empty().append($('<label class="total-ss-all">').append(
+				$('<input type="checkbox">').prop('checked', sel.length == sessions.length), ' All sessions'));
+			for (var i = 0; i < sessions.length; i++) {
+				var idx = sessions[i];
+				popup.append($('<label>').append(
+					$('<input type="checkbox" data-ss="' + idx + '">').prop('checked', sel.indexOf(idx) != -1),
+					' ', $('<span>').text(ssData[idx]['name'])));
+			}
+		}
+
+		function showPopup(show) {
+			popup.toggle(show);
+			// lift the scramble window so the list isn't painted under neighbouring windows
+			wrap.closest('.mywindow').css('z-index', show ? 40 : '');
+		}
+
+		popup.on('change', 'input', function() {
+			var sessions = getSessions()[0];
+			var boxes = popup.find('input[data-ss]');
+			if ($(this).closest('.total-ss-all').length) {
+				boxes.prop('checked', this.checked);
+			}
+			var list = boxes.filter(':checked').map(function() {
+				return ~~$(this).attr('data-ss');
+			}).get();
+			popup.find('.total-ss-all input').prop('checked', list.length == sessions.length);
+			kernel.setProp('totalss', list.length == sessions.length ? 'all' : JSON.stringify(list));
+			kernel.blur(); // give keyboard focus back to the timer
+		});
+
+		trigger.click(function() {
+			var show = !popup.is(':visible');
+			if (show) {
+				buildPopup();
+			}
+			showPopup(show);
+			kernel.blur();
+		});
+
+		$(document).on('mousedown touchstart', function(e) {
+			if (popup.is(':visible') && !$(e.target).closest(wrap).length) {
+				showPopup(false);
+			}
+		});
+
+		$(window).bind('resize', fit);
+
+		$(function() {
+			kernel.regProp('stats', 'totalss', ~5, 'Total Time Sessions', ['']);
+			kernel.regListener('totaltime', 'property', function(signal, value) {
+				if (value[0] == 'scrType') {
+					fit();
+				} else {
+					update();
+				}
+			}, /^(sessionData|sessionN|totalss|scrType)$/);
+			scramble && scramble.prependTitle(wrap);
+		});
+
+		return {
+			update: update
+		};
+	})();
+
+	function toggleExtraStats() {
+		extraStatsExpanded = !extraStatsExpanded;
+		sumtable.toggleClass('stat-open', extraStatsExpanded);
+		// keep the solve list sized to the summary table while it animates
+		var end = $.now() + EXTRA_ANIM_MS + 50;
+		(function step() {
+			resultsHeight();
+			if ($.now() < end) {
+				requestAnimFrame(step);
+			}
+		})();
+	}
 
 	var MAX_ITEMS = 50;
 
@@ -136,6 +357,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 		var timeTh = $('<th class="click">');
 		var len1Th = $('<th class="click">');
 		var len2Th = $('<th class="click">');
+		var len3Th = $('<th class="click">');
 		var shownIdxs = [];
 		var hheadIdx = 0;
 		var nextRank = null;
@@ -154,9 +376,9 @@ var stats = execMain(function(kpretty, round, kpround) {
 				rank.sort(function(a, b) {
 					return TimeStat.dnfsort(times_stats_table.timeAt(a), times_stats_table.timeAt(b));
 				});
-			} else if (idx == 1 || idx == 2) {
-				var len = idx == 1 ? len1 : len2;
-				var runstat = times_stats_list.runAvgMean(0, times.length, len, (idx == 1 ? stat1 : stat2) > 0 ? undefined : 0);
+			} else if (idx >= 1 && idx <= 3) {
+				var len = [0, len1, len2, len3][idx];
+				var runstat = times_stats_list.runAvgMean(0, times.length, len, [0, stat1, stat2, stat3][idx] > 0 ? undefined : 0);
 				rank.sort(function(a, b) {
 					if (Math.max(a, b) < len - 1) {
 						return 0;
@@ -221,6 +443,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 			timeTh.unbind('click').click(changeRank.bind(null, 0));
 			len1Th.unbind('click').click(changeRank.bind(null, 1));
 			len2Th.unbind('click').click(changeRank.bind(null, 2));
+			len3Th.unbind('click').click(changeRank.bind(null, 3));
 			updateAvgRow(curDim);
 			allUpdate && updateUtil(['table']);
 			scrollDiv.scrollTop(kernel.getProp('statinv') ? table[0].scrollHeight : 0);
@@ -255,7 +478,8 @@ var stats = execMain(function(kpretty, round, kpround) {
 			timeTh.html(STATS_TIME + (rankIdx == 0 ? '*' : ''));
 			len1Th.html((stat1 > 0 ? 'ao' : 'mo') + len1 + (rankIdx == 1 ? '*' : ''));
 			len2Th.html((stat2 > 0 ? 'ao' : 'mo') + len2 + (rankIdx == 2 ? '*' : ''));
-			title.empty().append(filterTh, timeTh, len1Th, len2Th);
+			len3Th.html((stat3 > 0 ? 'ao' : 'mo') + len3 + (rankIdx == 3 ? '*' : ''));
+			title.empty().append(filterTh, timeTh, len1Th, len2Th, len3Th);
 			if (curDim > 1) {
 				for (var i = 0; i < curDim; i++) {
 					title.append('<th>P.' + (i + 1) + '</th>');
@@ -264,7 +488,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 		}
 
 		function updateFrom(idx) {
-			var endIdx = Math.min(idx + Math.max(len1, len2), times.length);
+			var endIdx = Math.min(idx + Math.max(len1, len2, len3), times.length);
 			var isStatInv = kernel.getProp('statinv');
 			var rows = avgRow.parent().children();
 			for (var i = 0; i < shownIdxs.length; i++) {
@@ -360,7 +584,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 
 	var floatCfm = (function() {
 		var cfmDiv = $('<div style="text-align:center; font-family: initial;">');
-		var cfmTime = $('<span style="font-size:2.5em;"/>');
+		var cfmTime = $('<span style="font-size:2.5em;" class="cfm-time" data="t" title="Click to edit the time"/>');
 		var cfmTxtR = $('<input type="text">').css('width', '8em');
 		var cfmDelR = $('<input type="button" data="d">').val("X");
 		var cfmScrR = $('<input type="text" readonly>').css('width', '8em');
@@ -401,6 +625,8 @@ var stats = execMain(function(kpretty, round, kpround) {
 			if (which == 'p') {
 				var selected = {" OK ": 0, " +2 ": 2000, " DNF ": -1}[target.html()];
 				setPenalty(selected, cfmIdx);
+			} else if (which == 't') {
+				editTime(target.is(cfmTime) ? e : null);
 			} else if (which == 'd') {
 				if (delIdx(cfmIdx)) {
 					cfmIdx = undefined;
@@ -459,7 +685,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 				reviewElem = $('<span class="click" data="r">' + STATS_REVIEW + '</span>');
 				reviewElem = $('<tr>').append($('<td>').append(reviewElem), $('<td>').append(cfmExt));
 			}
-			cfmDiv.empty().append(cfmTime, '<br>', prettyMPA(time[0]), '<br>')
+			cfmDiv.empty().append($('<span class="cfm-time-wrap">').append(cfmTime, '<span class="click cfm-time-pen" data="t" title="Edit time">&#9998;</span>'), '<br>', prettyMPA(time[0]), '<br>')
 				.append('<span class="click" data="c"> &#128203; </span>|<span class="click" data="p"> OK </span>|<span class="click" data="p"> +2 </span>|<span class="click" data="p"> DNF </span>| ', cfmDelR)
 				.append('<br>', $('<table style="display:inline-block;">').append(
 					$('<tr>').append(`<td>${STATS_COMMENT}</td>`, $('<td>').append(cfmTxtR)),
@@ -533,6 +759,128 @@ var stats = execMain(function(kpretty, round, kpround) {
 			setPenalty(value, times.length - 1);
 		}
 
+		// Parse a typed time the same way typing-mode entry does: "12.529", "1:02.34",
+		// or digits only, read with the "entering in integer" (intUN) setting.
+		function parseTimeInput(str) {
+			var m = /^\s*(\d*?):?(\d*?):?(\d*\.?\d*?)\s*$/.exec(str);
+			if (!m || m[3] == '') {
+				return null;
+			}
+			var time = Math.round(3600000 * ~~m[1] + 60000 * ~~m[2] + 1000 * parseFloat(m[3]));
+			if (m[1] == '' && m[2] == '' && /^\d+$/.exec(m[3])) {
+				var intUN = kernel.getProp('intUN') || 20100;
+				time = Math.floor(time / (intUN % 10000));
+				var hh = Math.floor(time / 10000000);
+				var mi = Math.floor(time / 100000) % 100;
+				var ss = time % 100000;
+				if (intUN > 20000) {
+					time = (60 * hh + mi) * 60000 + ss;
+				} else if (intUN > 10000) {
+					time = (100 * hh + mi) * 60000 + ss;
+				}
+			}
+			return time > 0 ? time : null;
+		}
+
+		// full-precision m:ss.mmm, independent of the display precision, so an unchanged edit is a no-op
+		function rawTimeStr(ms) {
+			var m = Math.floor(ms / 60000);
+			var s = (ms % 60000) / 1000;
+			return m > 0 ? m + ':' + (s < 10 ? '0' : '') + s.toFixed(3) : s.toFixed(3);
+		}
+
+		// Replace the raw time (before penalty) of solve idx. For multi-phase solves only the
+		// last phase changes, so the new total must stay above the previous split.
+		function setTime(value, idx) {
+			var curTime = timesAt(idx)[0];
+			if (curTime.length > 2 && value <= curTime[2]) {
+				return false;
+			}
+			if (curTime[1] == value) {
+				return true;
+			}
+			rollBackExec(idx, function() {
+				timesAt(idx)[0][1] = value;
+				timesExtra[idx] = null;
+			});
+			sessionManager.save(idx);
+			table_ctrl.updateFrom(idx);
+			updateUtil(['edit', idx]);
+			return true;
+		}
+
+		// character offset under a click in the displayed time, or -1
+		function caretFromClick(e) {
+			var pos = document.caretPositionFromPoint ? document.caretPositionFromPoint(e.clientX, e.clientY) :
+				document.caretRangeFromPoint ? document.caretRangeFromPoint(e.clientX, e.clientY) : null;
+			if (!pos) {
+				return -1;
+			}
+			var node = pos.offsetNode || pos.startContainer;
+			return $.contains(cfmTime[0], node) ? (pos.offset !== undefined ? pos.offset : pos.startOffset) : -1;
+		}
+
+		// Inline editor for the time. clickEvent: the click on the time (caret goes where it was
+		// clicked, if the displayed text matches the raw time), or null (caret at the end).
+		function editTime(clickEvent) {
+			var idx = cfmIdx;
+			if (!times[idx] || cfmTime.find('input').length) {
+				return;
+			}
+			var raw = rawTimeStr(timesAt(idx)[0][1]);
+			var caret = raw.length;
+			if (clickEvent && cfmTime.text() == raw) {
+				var clicked = caretFromClick(clickEvent);
+				caret = clicked < 0 ? caret : Math.min(clicked, raw.length);
+			}
+			var input = $('<input type="text" class="cfm-time-input" inputmode="decimal" autocomplete="off" spellcheck="false">').val(raw);
+			var done = false;
+
+			function fitWidth() {
+				input.css('width', (Math.max(input.val().length, 4) + 0.6) + 'ch');
+			}
+
+			function finish(commit) {
+				if (done) {
+					return;
+				}
+				done = true;
+				if (commit) {
+					var value = parseTimeInput(input.val());
+					if (value == null || !setTime(value, idx)) {
+						logohint.push(LGHINT_INVALID);
+					}
+				}
+				if (idx == cfmIdx) {
+					genDiv();
+				}
+			}
+
+			// mousedown is cancelled so the field keeps focus and blur doesn't save before a click lands
+			var saveBtn = $('<span class="cfm-time-btn cfm-time-save" title="Save (Enter)">&#10003;</span>')
+				.on('mousedown', false).click(finish.bind(null, true));
+			var cancelBtn = $('<span class="cfm-time-btn" title="Cancel (Esc)">&#10005;</span>')
+				.on('mousedown', false).click(finish.bind(null, false));
+
+			input.keydown(function(e) {
+				if (e.which == 13 || e.which == 27) {
+					finish(e.which == 13);
+					return false;
+				}
+			}).on('input', fitWidth).blur(function() {
+				// short delay so a tap on cancel (touch devices blur first) can still win
+				setTimeout(finish.bind(null, true), 150);
+			});
+			cfmTime.empty().append(input);
+			cfmTime.parent().addClass('editing').append(
+				$('<span class="cfm-time-ctrl">').append(saveBtn, cancelBtn),
+				'<span class="cfm-time-hint">Enter to save &middot; Esc to cancel</span>'
+			);
+			fitWidth();
+			input.focus();
+			input[0].setSelectionRange(caret, caret);
+		}
+
 		var toolDiv;
 
 		function execFunc(fdiv, signal) {
@@ -568,7 +916,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 		var prev = target.prevAll();
 		var row = prev.length;
 		var idx = ~~(row == 0 ? target : prev.eq(-1)).html().replace("*", "") - 1;
-		if (row > 4 || row < 0) {
+		if (row > 5 || row < 0) {
 			return;
 		}
 		switch (row) {
@@ -580,6 +928,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 			case 1: floatCfm.proc(idx); break;
 			case 2: setHighlight(times_stats_table, timesAt, idx - len1 + 1, len1, len1 * 10, stat1 < 0); break;
 			case 3: setHighlight(times_stats_table, timesAt, idx - len2 + 1, len2, len2 * 10, stat2 < 0); break;
+			case 4: setHighlight(times_stats_table, timesAt, idx - len3 + 1, len3, len3 * 10, stat3 < 0); break;
 		}
 	}
 
@@ -620,9 +969,10 @@ var stats = execMain(function(kpretty, round, kpround) {
 		var time = timesAt(i);
 		var curTime = time[0];
 		times_stats_list.genStats();
-		var st0pb = times_stats_list.isBestAvg(2, i);
+		var st0pb = times_stats_list.isBestAvg(3, i); // single bests come after the 3 averages
 		var st1pb = times_stats_list.isBestAvg(0, i - len1 + 1);
 		var st2pb = times_stats_list.isBestAvg(1, i - len2 + 1);
+		var st3pb = times_stats_list.isBestAvg(2, i - len3 + 1);
 		var tdtm = '<td class="times">';
 		var tdpb = '<td class="times pb">';
 
@@ -639,9 +989,11 @@ var stats = execMain(function(kpretty, round, kpround) {
 
 		var st1 = times_stats_table.runAvgMean(i - len1 + 1, len1, 0, stat1 > 0 ? undefined : 0);
 		var st2 = times_stats_table.runAvgMean(i - len2 + 1, len2, 0, stat2 > 0 ? undefined : 0);
+		var st3 = times_stats_table.runAvgMean(i - len3 + 1, len3, 0, stat3 > 0 ? undefined : 0);
 		ret.push(
 			(st1 ? (st1pb ? tdpb : tdtm) + prettyFunc[1](st1[0][0]) : '<td>-') + '</td>' +
-			(st2 ? (st2pb ? tdpb : tdtm) + prettyFunc[1](st2[0][0]) : '<td>-') + '</td>'
+			(st2 ? (st2pb ? tdpb : tdtm) + prettyFunc[1](st2[0][0]) : '<td>-') + '</td>' +
+			(st3 ? (st3pb ? tdpb : tdtm) + prettyFunc[1](st3[0][0]) : '<td>-') + '</td>'
 		);
 		if (dim > 1) {
 			ret.push('<td>' + kpretty(curTime.at(-1)) + '</td>');
@@ -663,7 +1015,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 		var data = times_stats_table.getAllStats();
 		var prettyFunc = times_stats_table.prettyFunc || [kpretty, kpround];
 		var sum = len == data[0] ? 0 : (len - data[0]) * data[1];
-		avgRow.append(`<th colspan="4" data="0" class="times">${STATS_SOLVE}: ${len - data[0]}/${len}<br>` +
+		avgRow.append(`<th colspan="5" data="0" class="times">${STATS_SOLVE}: ${len - data[0]}/${len}<br>` +
 			STATS_AVG + ': ' + prettyFunc[1](data[1]) +
 			(kernel.getProp('statssum') ? `<br>${STATS_SUM}: ${prettyFunc[0](sum)}` : '') +
 			'</th>').css('font-size', '1.2em')
@@ -721,6 +1073,9 @@ var stats = execMain(function(kpretty, round, kpround) {
 		times_stats_table.getAllStats();
 		var statSrcSelect = genSrcSelect();
 		var prettyFunc = times_stats_table.prettyFunc || [kpretty, kpround];
+		var showThres = kernel.getProp('statthres', false);
+		var showBPA = kernel.getProp('statbpa', false);
+		var showWPA = kernel.getProp('statwpa', false);
 		var shead = [];
 		if (times.length > 0) {
 			var idx = times.length - 1;
@@ -729,31 +1084,38 @@ var stats = execMain(function(kpretty, round, kpround) {
 		} else {
 			shead.push('<td>-</td><td>-</td>');
 		}
-		var s = [];
-		var showThres = kernel.getProp('statthres', false);
-		var showBPA = kernel.getProp('statbpa', false);
-		var showWPA = kernel.getProp('statwpa', false);
 		var thres = showThres ? times_stats_table.getThres() : null;
 		var bwpa = (showBPA || showWPA) ? times_stats_table.getBWPA() : null;
+		// Split averages: main (size <= 100) and extra (size > 100)
+		var sMain = [];
+		var sExtra = [];
 		for (var j = 0; j < avgSizes.length; j++) {
 			var size = Math.abs(avgSizes[j]);
 			var rowhead = '<tr><th>' + 'am' [avgSizes[j] >>> 31] + 'o' + size + '</th>';
+			var target = size > 100 ? sExtra : sMain;
 			if (times.length >= size) {
-				s.push(rowhead);
-				s.push('<td class="times click" data="c' + 'am' [avgSizes[j] >>> 31] + j + '">' + prettyFunc[1](times_stats_table.lastAvg[j][0]) + '</td>');
-				s.push('<td class="times click" data="b' + 'am' [avgSizes[j] >>> 31] + j + '">' + prettyFunc[1](times_stats_table.bestAvg(j, 0)) + '</td>');
-				showThres && s.push('<td class="times">' + (thres[j] < 0 ? ['N/A', '\u221E'][-1 - thres[j]] : prettyFunc[0](thres[j])) + '</td>');
+				target.push(rowhead);
+				target.push('<td class="times click" data="c' + 'am' [avgSizes[j] >>> 31] + j + '">' + prettyFunc[1](times_stats_table.lastAvg[j][0]) + '</td>');
+				target.push('<td class="times click" data="b' + 'am' [avgSizes[j] >>> 31] + j + '">' + prettyFunc[1](times_stats_table.bestAvg(j, 0)) + '</td>');
+				showThres && target.push('<td class="times">' + (thres[j] < 0 ? ['N/A', '\u221E'][-1 - thres[j]] : prettyFunc[0](thres[j])) + '</td>');
 			} else if (times.length == size - 1 && (showBPA || showWPA)) {
-				s.push(rowhead);
-				s.push('<td>-</td><td>-</td>');
-				showThres && s.push('<td>-</td>');
+				target.push(rowhead);
+				target.push('<td>-</td><td>-</td>');
+				showThres && target.push('<td>-</td>');
 			} else {
 				continue;
 			}
-			showBPA && s.push('<td class="times">' + prettyFunc[1](bwpa[0][j]) + '</td>');
-			showWPA && s.push(avgSizes[j] < 0 ? '<td>-</td>' : ('<td class="times">' + prettyFunc[1](bwpa[1][j]) + '</td>'));
-			s.push('</tr>');
+			showBPA && target.push('<td class="times">' + prettyFunc[1](bwpa[0][j]) + '</td>');
+			showWPA && target.push(avgSizes[j] < 0 ? '<td>-</td>' : ('<td class="times">' + prettyFunc[1](bwpa[1][j]) + '</td>'));
+			target.push('</tr>');
 		}
+		// Worst time row (in the "current" column; the remaining columns stay empty)
+		var totalExtraRows = '';
+		if (times.length > 0) {
+			var emptyCells = '<td></td>' + (showThres ? '<td></td>' : '') + (showBPA ? '<td></td>' : '') + (showWPA ? '<td></td>' : '');
+			totalExtraRows += '<tr><th>worst</th><td class="times click" data="ws">' + prettyFunc[0](times_stats_table.worstTime) + '</td>' + emptyCells + '</tr>';
+		}
+		var hasExtras = sExtra.length > 0 || totalExtraRows.length > 0;
 		var curTh = $('<tr>').append('<th></th><th>' + hlstr[1] + '</th><th>' + hlstr[0] + '</th>');
 		if (showThres) {
 			curTh.append('<th>' + hlstr[13] + '</th>');
@@ -772,8 +1134,17 @@ var stats = execMain(function(kpretty, round, kpround) {
 				$('<th style="padding:0">').append(statSrcSelect),
 				shead.join("")
 			),
-			s.join("")
+			sMain.join("")
 		);
+		if (hasExtras && times.length > 0) {
+			var extraRows = $(sExtra.join("") + totalExtraRows).addClass('stat-extra');
+			// cells can't animate height, so each cell's content gets a wrapper that can
+			extraRows.children().wrapInner('<div class="stat-cell">');
+			var nCols = 3 + (showThres ? 1 : 0) + (showBPA ? 1 : 0) + (showWPA ? 1 : 0);
+			sumtable.append(extraRows,
+				'<tr class="stat-toggle-row"><td colspan="' + nCols + '"><span class="stat-toggle"></span></td></tr>');
+		}
+		sumtable.toggleClass('stat-open', extraStatsExpanded);
 		resultsHeight();
 	}
 
@@ -782,6 +1153,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 			return;
 		}
 		updateSumTable();
+		totalTime.update();
 		for (var util in statUtils) {
 			statUtils[util](msg);
 		}
@@ -926,7 +1298,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 	}
 
 	function infoClick(times_stats, timesAt, e) {
-		var which = $(e.target).attr('data');
+		var which = $(e.target).closest('[data]').attr('data');
 		if (which == undefined) {
 			return;
 		}
@@ -965,9 +1337,9 @@ var stats = execMain(function(kpretty, round, kpround) {
 		return times[idx];
 	}
 
-	var avgSizes = [-3, 5, 12, 50, 100, 1000];
+	var avgSizes = [-3, 5, 12, 25, 100, 1000];
 	var times_stats_table = new TimeStat(avgSizes, 0, timeAt);
-	var times_stats_list = new TimeStat([5, 12], 0, timeAt);
+	var times_stats_list = new TimeStat([5, 12, 25], 0, timeAt);
 
 	function getSortedTimesByDate(times, dedup) {
 		var sorted = [], ret = [];
@@ -1693,14 +2065,14 @@ var stats = execMain(function(kpretty, round, kpround) {
 		if (!force && /^\s*([am]o\d+[\s,;]*)+\s*$/.exec(curValue)) {
 			return;
 		}
-		var input = $.prompt('Statistics Details', curValue || 'mo3 ao5 ao12 ao100 ao1000');
+		var input = $.prompt('Statistics Details', curValue || 'mo3 ao5 ao12 ao25 ao100 ao1000');
 		if (/^\s*([am]o\d+[\s,;]*)+\s*$/.exec(input) && avgSizesStd(input)) {
 			kernel.setProp('statalu', input);
 		} else {
 			if (input != null) {
 				$.alert('INVALID VALUES!');
 			}
-			kernel.setProp('statal', 'mo3 ao5 ao12 ao100 ao1000');
+			kernel.setProp('statal', 'mo3 ao5 ao12 ao25 ao100 ao1000');
 			kernel.reprop();
 		}
 	}
@@ -1708,7 +2080,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 	function updateStatalU(statal) {
 		var avgSizesNew = avgSizesStd(statal);
 		if (!avgSizesNew) {
-			kernel.setProp('statal', 'mo3 ao5 ao12 ao100 ao1000');
+			kernel.setProp('statal', 'mo3 ao5 ao12 ao25 ao100 ao1000');
 			kernel.reprop();
 			return;
 		}
@@ -1721,7 +2093,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 
 	var curScramble = "";
 
-	var stat1 = 5, stat2 = 12, len1 = 5, len2 = 12;
+	var stat1 = 5, stat2 = 12, stat3 = 25, len1 = 5, len2 = 12, len3 = 25;
 
 	var curScrType = '333';
 
@@ -1733,14 +2105,16 @@ var stats = execMain(function(kpretty, round, kpround) {
 		} else if (signal == 'scramble' || signal == 'scrambleX') {
 			curScramble = value[1];
 		} else if (signal == 'property') {
-			if (/^(:?useMilli|timeFormat|stat[12][tl]|statinv)$/.exec(value[0])) {
+			if (/^(:?useMilli|timeFormat|stat[123][tl]|statinv)$/.exec(value[0])) {
 				roundMilli = kernel.getProp('useMilli') ? 1 : 10;
-				if (/^stat[12][tl]$/.exec(value[0])) {
+				if (/^stat[123][tl]$/.exec(value[0])) {
 					stat1 = [1, -1][~~kernel.getProp('stat1t')] * kernel.getProp('stat1l');
 					stat2 = [1, -1][~~kernel.getProp('stat2t')] * kernel.getProp('stat2l');
+					stat3 = [1, -1][~~kernel.getProp('stat3t', 0)] * kernel.getProp('stat3l', 25);
 					len1 = Math.abs(stat1);
 					len2 = Math.abs(stat2);
-					times_stats_list = new TimeStat([stat1, stat2], times.length, timeAt);
+					len3 = Math.abs(stat3);
+					times_stats_list = new TimeStat([stat1, stat2, stat3], times.length, timeAt);
 				} else if (value[0] == 'useMilli') {
 					times_stats_table.reset(times.length);
 					times_stats_list.reset(times.length);
@@ -1754,6 +2128,10 @@ var stats = execMain(function(kpretty, round, kpround) {
 				resultsHeight();
 			} else if (value[0] == 'statal') {
 				var statal = value[1];
+				if (statal == 'mo3 ao5 ao12 ao100 ao1000') { // old preset, now includes ao25
+					kernel.setProp('statal', 'mo3 ao5 ao12 ao25 ao100 ao1000');
+					return;
+				}
 				if (statal == 'u') {
 					checkStatalU(value[2] == 'modify');
 				}
@@ -1830,7 +2208,7 @@ var stats = execMain(function(kpretty, round, kpround) {
 		kernel.regListener('stats', 'time', procSignal);
 		kernel.regListener('stats', 'scramble', procSignal);
 		kernel.regListener('stats', 'scrambleX', procSignal);
-		kernel.regListener('stats', 'property', procSignal, /^(:?useMilli|timeFormat|stat(:?sum|thres|[bw]pa|[12][tl]|alu?|inv|Hide|src|ssum)|session(:?Data)?|scrType|phases|trimr?|view|wndStat|sr_.*)$/);
+		kernel.regListener('stats', 'property', procSignal, /^(:?useMilli|timeFormat|stat(:?sum|thres|[bw]pa|[123][tl]|alu?|inv|Hide|src|ssum)|session(:?Data)?|scrType|phases|trimr?|view|wndStat|sr_.*)$/);
 		kernel.regListener('stats', 'ctrl', procSignal, /^stats$/);
 		kernel.regListener('stats', 'ashow', procSignal);
 		kernel.regListener('stats', 'button', procSignal);
@@ -1878,10 +2256,12 @@ var stats = execMain(function(kpretty, round, kpround) {
 		kernel.regProp('stats', 'stat1l', 2, stattl[1].replace('%d', 1), [5, 3, 1000], 1);
 		kernel.regProp('stats', 'stat2t', 1, stattl[0].replace('%d', 2), [0, [0, 1], stattl.slice(2)], 1);
 		kernel.regProp('stats', 'stat2l', 2, stattl[1].replace('%d', 2), [12, 3, 1000], 1);
+		kernel.regProp('stats', 'stat3t', 1, stattl[0].replace('%d', 3), [0, [0, 1], stattl.slice(2)], 1);
+		kernel.regProp('stats', 'stat3l', 2, stattl[1].replace('%d', 3), [25, 3, 1000], 1);
 		kernel.regProp('stats', 'rsfor1s', 0, STATS_RSFORSS, [false]);
-		kernel.regProp('stats', 'statalu', 5, PROPERTY_STATALU, ['mo3 ao5 ao12 ao100 ao1000'], 1);
-		kernel.regProp('stats', 'statal', 1, PROPERTY_STATAL, ['mo3 ao5 ao12 ao100 ao1000', ['mo3 ao5 ao12 ao100', 'mo3 ao5 ao12 ao100 ao1000', 'mo3 ao5 ao12 ao25 ao50 ao100', 'mo3 ao5 ao12 ao25 ao50 ao100 ao200 ao500 ao1000 ao2000 ao5000 ao10000', 'u'],
-			['mo3 ao5 ao12 ao100', 'mo3 ao5 ao12 ao100 ao1000', 'mo3 ao5 ao12 ao25 ao50 ao100', 'mo3 ao5 ao12 ao25 ao50 ao100 ao200 ao500 ao1000 ao2000 ao5000 ao10000', 'Custom']
+		kernel.regProp('stats', 'statalu', 5, PROPERTY_STATALU, ['mo3 ao5 ao12 ao25 ao100 ao1000'], 1);
+		kernel.regProp('stats', 'statal', 1, PROPERTY_STATAL, ['mo3 ao5 ao12 ao25 ao100 ao1000', ['mo3 ao5 ao12 ao100', 'mo3 ao5 ao12 ao25 ao100 ao1000', 'mo3 ao5 ao12 ao25 ao50 ao100', 'mo3 ao5 ao12 ao25 ao50 ao100 ao200 ao500 ao1000 ao2000 ao5000 ao10000', 'u'],
+			['mo3 ao5 ao12 ao100', 'mo3 ao5 ao12 ao25 ao100 ao1000', 'mo3 ao5 ao12 ao25 ao50 ao100', 'mo3 ao5 ao12 ao25 ao50 ao100 ao200 ao500 ao1000 ao2000 ao5000 ao10000', 'Custom']
 		], 1);
 		kernel.regProp('stats', 'delmul', 0, PROPERTY_DELMUL, [true]);
 		kernel.regProp('ui', 'statHide', ~0, 'Hide Session Title', [false]);
