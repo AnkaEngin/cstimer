@@ -1,0 +1,14 @@
+{
+  "name": "cstimer-sync-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Azure Static Web Apps managed Functions API that stores csTimer sync data in Blob Storage",
+  "main": "src/functions/*.js",
+  "scripts": {
+    "start": "func start"
+  },
+  "dependencies": {
+    "@azure/functions": "^4.5.0",
+    "@azure/storage-blob": "^12.26.0"
+  }
+}

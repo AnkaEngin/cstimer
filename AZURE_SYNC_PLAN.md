@@ -1,176 +1,116 @@
-# Azure Hosting + Cross-Device Sync — Implementation Plan
+# Azure Hosting + Cross-Device Sync
 
-Status: **PLAN ONLY — no code written yet.** Review this, then I'll implement.
+Status: **code written and tested locally; Azure configuration and first deploy still to do** (see "Setup checklist").
 
 ## Goal
 
 - Open csTimer from a stable HTTPS URL instead of `php -S localhost:8000`.
 - Store session data + settings in Azure so they're consistent across all your devices.
-- Sign in with Entra (Microsoft) — single user (just you), locked down so only your account can read/write.
-- Sync cadence: **pull on load + on tab focus, push every ~60s when something changed.**
-
-## Why this is low-risk in csTimer
-
-csTimer already serializes **everything** (all sessions + all settings) into one JSON object and already syncs that exact blob to a file, to Google Drive, and to its own server:
-
-- Export bundle shape (`export.js`): `{ session1: [...solves], session2: [...], ..., properties: {...settings} }`
-- Produced by [`storage.exportAll()`](src/js/lib/storage.js#L137); restored by [`storage.importAll()`](src/js/lib/storage.js#L169) + `kernel.loadProp()` (see [`loadData()`](src/js/export.js#L63)).
-- There's already a **silent** sync precedent (`downloadDataGGL(silent)` for Google Drive).
-
-**Azure becomes a third sync provider.** IndexedDB stays as the local/offline cache, so the app keeps working offline (it's a PWA) and reconciles when back online.
-
----
+- Sign in with Microsoft (Entra); only your account can read or write the data.
+- Sync cadence: **pull on load + on tab focus, push every ~60s when something changed, flush when the tab is hidden.**
 
 ## Architecture
 
 ```
-   Browser (csTimer PWA)
-        │  1. open https://<your-app>.azurestaticapps.net
-        │  2. SWA route guard → Entra login → back, authenticated (cookie)
+   Browser (csTimer)                       src/js/lib/azuresync.js
+        │  https://<swa-host>.azurestaticapps.net
+        │  every route requires the invite-only "owner" role (sign-in: /.auth/login/aad)
         ▼
 ┌──────────────────────────────────┐
-│  Azure Static Web App (Free)     │  hosts dist/local (HTML/JS/CSS)
-│  - built-in Entra (aad) auth     │  /.auth/login/aad — no MSAL code
-│  - HTTPS + global CDN            │
-│  - route guard: auth required    │
+│  Static Web App "swacstimer"     │  serves dist/local + staticwebapp.config.json
+│  built-in Entra sign-in (Free)   │
 └───────────────┬──────────────────┘
-                │ /api/data  (cookie auto-attached)
+                │ /api/data  (cookie; SWA adds x-ms-client-principal)
                 ▼
 ┌──────────────────────────────────┐
-│  Managed Azure Functions (Node)  │  GET  /api/data → read your blob
-│  - reads x-ms-client-principal   │  POST /api/data → write your blob (If-Match)
-│  - guard: oid === ALLOWED_OID    │  403 for anyone else
+│  Managed Functions, Node 22      │  api/src/sync.js
+│  userId must be in               │  GET  → stored bundle (+ etag)
+│  ALLOWED_USER_ID, else 403       │  POST → conditional write (etag), or force + backup
 └───────────────┬──────────────────┘
                 ▼
 ┌──────────────────────────────────┐
-│  Azure Blob Storage (private)    │  container "userdata"
-│  - blob: <your-oid>.json         │  the export bundle
-│  - versioning + soft delete ON   │  recover from bad writes
+│  Storage "storagecstimer7061"    │  container "userdata" (created automatically)
+│  - cstimer.json                  │  the export bundle, gzip
+│  - conflicts/<time>.json         │  copies replaced by a conflict overwrite
 └──────────────────────────────────┘
 ```
 
-**Component choices & rationale**
-- **Static Web Apps (Free)** — gives a real URL, free SSL/CDN, built-in Entra auth (zero auth code), and managed Functions in the same deployment. Best fit for "just open a URL."
-- **Managed Functions (Node)** — ships with the SWA; the API and site deploy together from one GitHub Action.
-- **Blob Storage, one blob per user** — the data is a JSON document; a blob is the simplest, cheapest store and mirrors the existing Google Drive `cstimer.txt` model. Connection string lives only in server-side app settings.
-- **Last-write-wins + ETag** — fine for a single person not solving on two devices in the same second; blob versioning is the safety net.
+The synced blob is a normal csTimer export (the same bundle as Export → To File). Downloading `cstimer.json` from the portal gives a file that csTimer's "Import from file" accepts.
 
----
+## Changes from the original plan
 
-## Part A — Azure resources you create (portal)
+| Original plan | What was built | Why |
+|---|---|---|
+| Custom Entra app registration (A3), `AAD_CLIENT_ID` / `AAD_CLIENT_SECRET`, single tenant | Built-in (pre-configured) Entra provider; no app registration or secret | Custom auth providers are [Standard plan only](https://learn.microsoft.com/en-us/azure/static-web-apps/authentication-custom). The built-in provider lets any Microsoft account sign in, so the API does the locking. |
+| `ALLOWED_OID` = Entra object ID | `ALLOWED_USER_ID` = the Static Web Apps `userId` from `/.auth/me` | The API never sees the object ID: `x-ms-client-principal` has no claims, and `userId` is an [app-specific id](https://learn.microsoft.com/en-us/azure/static-web-apps/user-information). Comma-separate several ids if you sign in with more than one account. |
+| Blob `<oid>.json` | Blob `cstimer.json` | Single user; the data shouldn't move if your `userId` changes. |
+| `navigationFallback` | Not used | csTimer is one page with no client-side routes; a fallback would only hide real 404s. |
+| Last-write-wins, rely on blob versioning | Same rule, plus the server copies the replaced blob to `conflicts/` before any conflict overwrite | Recovery works even if versioning is off. |
+| Service worker question | Not applicable | `make local` doesn't ship `sw.js`, so nothing caches a stale `index.html`. The config sends `Cache-Control: no-cache` so each deploy is picked up. |
+| `sendBeacon` on exit | `fetch(..., {keepalive: true})` when the gzip body is under 60 KB, else a normal fetch | Beacons are capped around 64 KB. Nothing is lost if the flush doesn't finish: the next load pushes it. |
+| Settings sync scope | Full `properties` blob (as planned) | Device-specific settings sync too; can be narrowed later. |
 
-Create these manually, then give me the captured values (marked **→ capture**).
+## How sync decides (azuresync.js)
 
-### A1. Resource group
-- e.g. `rg-cstimer`, region near you (e.g. East US / West Europe).
+The module stays dormant unless `/.auth/me` returns a signed-in user, so GitHub Pages and `php -S` dev are unaffected.
 
-### A2. Storage account + container
-- Storage account: `StorageV2`, **LRS**, e.g. `stcstimer<something-unique>`.
-- Enable **Blob versioning** and **soft delete (7+ days)** under Data protection.
-- Create a **private** container named `userdata`.
-- **→ capture:** the storage account **connection string** (Access keys → Connection string).
+It remembers `{etag, hash}` in `localStorage['azsync']`: the cloud etag and the hash of the local bundle at the last sync. "Local changes" means the current bundle's hash differs from that `hash`. Edits are noticed through `storage.set/del` and settings changes, but the hash is what decides, so re-saving identical data never pushes.
 
-### A3. Entra app registration (for login)
-- Azure AD → App registrations → New registration.
-  - Name: `csTimer`.
-  - Supported account types: **Single tenant** (your tenant only).
-  - Redirect URI (Web): `https://<your-swa-host>/.auth/login/aad/callback`
-    *(you'll get `<your-swa-host>` after A4; come back and add it).*
-- Certificates & secrets → New client secret. **→ capture** the secret **value**.
-- Overview → **→ capture** Application (client) ID and Directory (tenant) ID.
+| Situation | Action |
+|---|---|
+| Cloud empty | This device uploads (create-only; if another device got there first, it adopts theirs instead) |
+| Cloud unchanged, local changed | Push (conditional on the etag) |
+| Cloud changed, this device **never synced** | Adopt the cloud copy and reload. A new device can never overwrite the cloud. |
+| Cloud changed, no local changes | Adopt the cloud copy and reload |
+| Cloud changed **and** local changed | Keep this device's data; the server backs up the cloud copy to `conflicts/` first, and a logo hint says so |
+| Session expired (API redirects to login) | Logo hint; the page reloads (sign-in) the next time the tab is shown; pending changes are pushed after |
+| Account not in `ALLOWED_USER_ID` | Logo hint showing your `userId`; sync turns off until reload |
 
-### A4. Static Web App
-- Create Static Web App (**Free** plan).
-- Link this GitHub repo, branch `master`.
-- When prompted for build details, pick "Custom" — we override everything in our own workflow, so values here don't matter (I'll set `skip_app_build` and deploy the prebuilt `dist/local`).
-- After creation: **→ capture** the **deployment token** (Manage deployment token) → you'll store it as GitHub secret `AZURE_STATIC_WEB_APPS_API_TOKEN`.
-- **→ capture** the app's default hostname `https://<your-app>.azurestaticapps.net` → put it back into A3's redirect URI.
+After adopting cloud data, the next load records the re-exported hash without pushing (csTimer normalizes settings on startup), so devices don't echo each other. A reload guard stops auto-applying after 3 reloads in a minute.
 
-### A5. Static Web App configuration (app settings)
-In the SWA → Configuration, add:
-- `AAD_CLIENT_ID` = client ID from A3
-- `AAD_CLIENT_SECRET` = secret value from A3
-- `STORAGE_CONNECTION_STRING` = connection string from A2
-- `ALLOWED_OID` = **your** Entra user object id (Azure AD → Users → your user → Object ID) — this is the single-user lock.
+## Files
 
-### A6. Find your object id
-- Azure AD → Users → (you) → **Object ID**. This is `ALLOWED_OID`. (It's also what the Function reads from `x-ms-client-principal` at runtime to compare.)
+- `staticwebapp.config.json`: requires the `owner` role everywhere (invite-only), blocks GitHub login, Node 22 API. `make azure` copies it into `dist/local`.
+- `api/`: managed Functions (v4 Node model): `src/functions/data.js` registers `/api/data`; `src/sync.js` holds the logic.
+- `src/js/lib/azuresync.js`: client module, added to `Makefile` `timerSrc` and `src/index.php`.
+- `src/js/kernel.js`: `azsync` added to the localStorage keys `cleanLocalStorage` keeps.
+- `src/js/export.js`: a manual file import keeps `azsync`, so the imported data is pushed rather than reverted.
+- `.github/workflows/azure-static-web-apps.yml`: on push to `master`, `make azure`, install the API with `npm ci --ignore-scripts`, then deploy `dist/local` + `api` without Azure's own build.
+- `.github/dependabot.yml`: weekly update PRs for the pinned actions and the `api/` packages.
 
----
+## Security
 
-## Part B — Code & config I will write
+- **Access**: every page and `/api/*` require the `owner` role, which only invited accounts get. The API also checks `ALLOWED_USER_ID`, so the data stays locked even if a role is handed out by mistake.
+- **PHP** runs only during the build, to turn `timer.php` into `index.html`. Azure serves static files and gets no `.php` files, so PHP server vulnerabilities (php2shell in Oct 2026, the Nov 19, 2026 release) don't reach the site. Both workflows use the newest PHP 8.4 patch on every run. Local `php -S` dev needs a patched PHP (`brew upgrade php`).
+- **npm**: the API has two direct dependencies (`@azure/functions`, `@azure/storage-blob`). The workflow installs them with `npm ci --omit=dev --ignore-scripts` (exact lockfile versions, no install scripts) and Azure's own install is skipped (`skip_api_build`).
+- **GitHub Actions** are pinned to commit SHAs, and checkout doesn't leave the GitHub token in `.git`.
+- **Dependabot** (`.github/dependabot.yml`) skips releases younger than 7 days, since hijacked npm releases are usually caught within days. Dependabot *alerts* and *security updates* are separate and must be switched on in the repo settings.
+- **Storage**: anonymous blob access off, HTTPS only, minimum TLS 1.2 (checked 2026-12-01). The connection string lives only in the SWA app settings.
 
-Nothing below exists yet; this is the change list.
+## Setup checklist
 
-### B1. `staticwebapp.config.json` (repo root → deployed)
-- Register the Entra provider using `AAD_CLIENT_ID` / `AAD_CLIENT_SECRET`, restricted to your tenant.
-- `routes`: require authenticated role on `/*` and `/api/*` (anonymous → redirect to `/.auth/login/aad`).
-- `navigationFallback` to `/index.html` for the SPA.
+1. **Storage** `storagecstimer7061` → Data management → Data protection: turn on **blob versioning** and **soft delete for blobs (7+ days)**. Recommended; the `conflicts/` backups work without them. With versioning on, add a Lifecycle management rule that deletes previous versions after 30 days, so old copies don't pile up. Then Security + networking → Access keys → copy a **connection string**.
+2. **Static Web App** `swacstimer` → Settings → Environment variables (app settings), add:
+   - `STORAGE_CONNECTION_STRING` = the connection string from step 1
+   - `ALLOWED_USER_ID` = leave out for now (step 6)
+3. **Deployment token**: `swacstimer` → Overview → Manage deployment token → copy. In GitHub, go to AnkaEngin/cstimer → Settings → Secrets and variables → Actions → New repository secret `AZURE_STATIC_WEB_APPS_API_TOKEN`.
+4. **Deploy**: commit and push to `master`. Watch "Deploy to Azure Static Web Apps" in the Actions tab. The GitHub Pages workflow keeps running too. In the repo settings, also turn on Dependabot alerts and security updates.
+5. **Invite yourself**: `swacstimer` → Settings → Role management → Invite. Provider: Microsoft Entra ID; invitee: the Microsoft account you'll sign in with; domain: the SWA host; role: `owner`. Open the invitation link and sign in with that account. Any other account that signs in gets a 403.
+6. **Lock the API to you**: open `https://<host>/.auth/me` and copy `clientPrincipal.userId`. csTimer's logo hint also shows it ("Azure sync is off: ... Your userId is ..."). Set `ALLOWED_USER_ID` to it in the SWA environment variables, then reload csTimer.
+7. **Move your data in**: in your current csTimer (GitHub Pages or localhost), Export → To File. On the Azure site, Export → Import from file. It's pushed within a minute.
+8. **Second device**: sign in with the same account (the role belongs to the account, so no new invitation). It adopts the cloud copy and reloads once.
 
-### B2. `api/` — managed Functions (Node)
-- `api/host.json`, `api/package.json` (dep: `@azure/storage-blob`).
-- `api/data/function.json` — HTTP trigger, methods `GET`,`POST`, route `data`.
-- `api/data/index.js`:
-  - Decode `x-ms-client-principal` (base64 JSON) → `userId` (oid). Reject if `userId !== process.env.ALLOWED_OID` (403).
-  - `GET`: read blob `<oid>.json`; return `{ data, etag }`, or 404 if none.
-  - `POST`: body `{ data, etag }`; write blob with `If-Match: etag` (optimistic concurrency). Return new etag. On 412, return 409 so the client pulls and reconciles.
-  - Blob access via `STORAGE_CONNECTION_STRING`.
+## Local testing
 
-### B3. `src/js/lib/azuresync.js` — client sync module (new)
-- Activates only on the Azure host (guards against running during plain local dev).
-- **Pull on load:** `GET /api/data`; if present, silently restore via the existing import path (sessions + `properties`) — a no-confirm variant of `loadData()`. If 404, do nothing (first run).
-- **Dirty tracking:** wrap [`storage.set()`](src/js/lib/storage.js#L58) and hook settings changes to mark `dirty`.
-- **Push loop:** every 60s, if `dirty`, `POST /api/data` with the current bundle + last known ETag; clear `dirty`; store returned ETag. On 409, pull remote then re-evaluate (last-write-wins).
-- **Pull on focus:** on `visibilitychange` (hidden→visible): if no local dirty changes and remote ETag differs, import remote; if local is dirty, push first. Avoids clobbering.
-- **Flush on exit:** `pagehide` / hidden → `navigator.sendBeacon('/api/data', ...)` to save the last solves.
-- Reuses `storage.exportAll`/`importAll`, `kernel.getProp`/`loadProp`, `mathlib.obj2str`/`str2obj` — no new serialization format.
+- Normal dev is unchanged: `php -S localhost:8000` from `src/` (sync stays dormant).
+- With sync: build `dist/local` (needs GNU sed, see CLAUDE.md), put `STORAGE_CONNECTION_STRING` and `ALLOWED_USER_ID` in `api/local.settings.json` (git-ignored), then run `npx @azure/static-web-apps-cli start dist/local --api-location api`. You also need Azure Functions Core Tools. In the emulator's mock sign-in, add `owner` to the roles.
 
-### B4. Wire the new file into both build paths
-- **Dev (uncompiled, `php -S` from `src`):** add a `<script src="js/lib/azuresync.js">` line to [`src/index.php`](src/index.php).
-- **Prod (compiled):** add `lib/azuresync.js` to `timerSrc` in the [`Makefile`](Makefile#L13).
+## Cost
 
-### B5. `.github/workflows/azure-static-web-apps.yml` (new)
-- Mirror the existing [`pages.yml`](.github/workflows/pages.yml): setup Java 11 + PHP 8, `mkdir dist/local dist/local/js dist/local/css && make local`.
-- Then `Azure/static-web-apps-deploy@v1` with:
-  - `skip_app_build: true`, `app_location: "dist/local"`, `api_location: "api"`
-  - `azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}`
-- Note: CI runs Ubuntu, so the GNU-`sed`/`md5sum` build steps work (the macOS caveat in CLAUDE.md doesn't apply in CI).
+Static Web Apps Free: $0 (managed Functions included). Blob storage for one JSON document plus versions: pennies a month.
 
----
+## Known limits
 
-## Part C — GitHub secret you add
-- Repo → Settings → Secrets → Actions → `AZURE_STATIC_WEB_APPS_API_TOKEN` = deployment token from A4.
-
----
-
-## Security model
-
-- Every route requires authentication (SWA route guard) — no anonymous access to the app or API.
-- The Function independently verifies the caller's Entra **oid** equals `ALLOWED_OID` → only you, even if someone else in the tenant authenticates.
-- Storage container is private; the connection string lives only in SWA server-side app settings, never shipped to the browser.
-- HTTPS enforced by SWA. Blob versioning + soft delete protect against bad writes / accidental overwrite.
-- Hardening option (later): swap connection string for **managed identity** if you move to a bring-your-own Function App on a paid plan.
-
-## Cost (single user)
-- Static Web Apps Free: **$0**. Managed Functions: included in Free. Blob storage for a JSON doc + versions: **pennies/month**. Realistically ~$0.
-
-## Conflict / data-loss behavior (be aware)
-- Two devices editing within the same minute → **last write wins**; the overwritten version is still recoverable from blob versioning.
-- Pull-on-focus reloads the page to apply remote data (same as today's import). If you have unsynced local solves, the client pushes them first, so they aren't lost.
-
-## Local development after this lands
-- Keep `php -S localhost:8000` from `src` for normal dev (sync module stays dormant off the Azure host).
-- To test sync locally, use the **SWA CLI** (`swa start`) which emulates Entra auth + the Functions API.
-
----
-
-## Open questions before/at implementation
-1. **Service worker**: csTimer ships a SW (`sw.js`) that aggressively caches. On the hosted version it can serve a stale `index.html`. Options: keep SW (offline, but slower to get updates) or disable it for the Azure build. Recommend: keep it, bump cache on deploy (the build already hashes cache).
-2. **Settings sync scope**: include device-specific settings (e.g. input device, BT pairing) or only sessions + general settings? Default plan: sync the full `properties` blob (simplest, matches export). Tell me if you want device-local settings excluded.
-3. **Reload-on-pull UX**: **DECIDED → automatic silent reload.** When a device detects newer remote data (on focus), it applies it without prompting. Safeguard: any local unsynced solves are pushed *first*, so a silent reload never discards local changes.
-
-## Suggested implementation order
-1. B2 Functions + B1 config (API works, testable with SWA CLI).
-2. B5 workflow + C secret → first deploy, confirm login + empty `/api/data`.
-3. B3 client module + B4 wiring → end-to-end sync.
-4. Cross-device test; enable versioning checks; tune the 60s loop.
+- **Conflicts don't merge.** If two devices both change data while out of sync (e.g. one offline), the one that syncs second wins, and the other's copy sits in `conflicts/` (and in blob versions). You'd have to recover it by hand through import.
+- Anyone with a Microsoft account can still get through Microsoft's sign-in page; they then get a 403 on every page and on the API. Stopping them at the sign-in page needs your own Entra app with "assignment required", which is a Standard plan feature (about $9/month).
+- The Free plan allows 25 invited users. An invitation link expires after the hours set when it's created; send a new one if it lapses.

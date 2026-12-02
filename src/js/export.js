@@ -89,11 +89,13 @@ var exportFunc = execMain(function() {
 				var wcaData = localStorage['wcaData'] || '{}';
 				var gglData = localStorage['gglData'] || '{}';
 				var locData = localStorage['locData'] || '{}';
+				var azsync = localStorage['azsync'] || '{}';
 				localStorage.clear();
 				localStorage['devData'] = devData;
 				localStorage['wcaData'] = wcaData;
 				localStorage['gglData'] = gglData;
 				localStorage['locData'] = locData;
+				localStorage['azsync'] = azsync; // keep the Azure sync baseline so imported data gets pushed
 				localStorage['properties'] = mathlib.obj2str(data['properties']);
 				kernel.loadProp();
 			}

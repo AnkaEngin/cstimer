@@ -1,0 +1,55 @@
+name: Deploy to Azure Static Web Apps
+
+on:
+  push:
+    branches: ["master"]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "azure-static-web-apps"
+  cancel-in-progress: false
+
+# Actions are pinned to full commit SHAs (release tag in the comment): a moved or hijacked tag can't
+# change what runs next to the deployment token. Dependabot (.github/dependabot.yml) proposes updates.
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '11'
+      - name: Setup php
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4' # installs the newest 8.4 patch release on every run
+          tools: none
+          coverage: none
+      - name: Setup node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22' # matches platform.apiRuntime in staticwebapp.config.json
+      - name: Build cstimer
+        run: mkdir dist/local dist/local/js dist/local/css && make azure
+      - name: Install API dependencies
+        working-directory: api
+        # Exact versions from package-lock.json, and no install scripts, so a hijacked package can't run code here.
+        run: npm ci --omit=dev --ignore-scripts
+      - name: Deploy to Azure Static Web Apps
+        uses: Azure/static-web-apps-deploy@4d27395796ac319302594769cfe812bd207490b1 # v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          action: upload
+          app_location: dist/local
+          api_location: api
+          skip_app_build: true
+          skip_api_build: true # deploy api/ as installed above instead of letting Azure run npm install

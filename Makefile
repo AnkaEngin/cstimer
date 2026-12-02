@@ -56,6 +56,7 @@ scramble/redi.js \
 scramble/slide.js \
 scramble/utilscramble.js \
 lib/storage.js \
+lib/azuresync.js \
 stats/timestat.js \
 stats/stats.js \
 stats/stattool.js \
@@ -177,6 +178,9 @@ local: all
 	cp $(dest)/js/cstimer.js $(dest)/local/js/cstimer.js
 	cp $(dest)/js/twisty.js $(dest)/local/js/twisty.js
 	cp $(dest)/css/style.css $(dest)/local/css/style.css
+
+azure: local
+	cp staticwebapp.config.json $(dest)/local/staticwebapp.config.json
 
 check: $(twistySrc) $(timerSrc)
 	@$(compile) --externs experiment/checkwrap.js $(src)/lang/en-us.js $(timerSrc) $(twistySrc) -O ADVANCED --checks-only --jscomp_off checkTypes
